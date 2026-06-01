@@ -1,0 +1,25 @@
+[tool.setuptools]
+packages = ["etl", "models"]
+
+[project]
+name = "dataset_transformation"
+version = "0.1.0"
+description = "ETL y API para carga de datos de telemetría de agua en Azure SQL Server."
+authors = [
+	{ name = "Tu Nombre", email = "tu.email@ejemplo.com" }
+]
+requires-python = ">=3.9"
+dependencies = [
+	"fastapi",
+	"uvicorn",
+	"sqlalchemy",
+	"pyodbc",
+	"pandas",
+	"python-dotenv",
+	"python-multipart"
+    ,"numpy"
+    ,"argparse"
+]
+
+[tool.uv]
+# Configuración opcional para uv

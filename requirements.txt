@@ -1,0 +1,2 @@
+# Este archivo ya no es necesario si usas uv y pyproject.toml
+# Puedes eliminarlo si migraste todas las dependencias.

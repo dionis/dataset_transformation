@@ -1,0 +1,13 @@
+Metadata-Version: 2.4
+Name: dataset_transformation
+Version: 0.1.0
+Summary: ETL y API para carga de datos de telemetría de agua en Azure SQL Server.
+Author-email: Tu Nombre <tu.email@ejemplo.com>
+Requires-Python: >=3.9
+Requires-Dist: fastapi
+Requires-Dist: uvicorn
+Requires-Dist: sqlalchemy
+Requires-Dist: pyodbc
+Requires-Dist: pandas
+Requires-Dist: python-dotenv
+Requires-Dist: python-multipart

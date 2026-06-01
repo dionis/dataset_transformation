@@ -1,0 +1,106 @@
+-- =============================================================================
+-- Miami-Dade WASD MCP — Drop All Objects
+-- Run this to completely reset the database and start fresh.
+-- =============================================================================
+-- Drop order (reverse of creation to respect FK dependencies):
+--   1. Compatibility views (dbo schema)
+--   2. Fact table
+--   3. Operational tables (Ops schema)
+--   4. Dimension tables (Dim schema)
+--   5. Schemas
+-- =============================================================================
+
+SET ANSI_NULLS ON;
+SET QUOTED_IDENTIFIER ON;
+GO
+
+-- =============================================================================
+-- 1. COMPATIBILITY VIEWS (dbo schema)
+-- =============================================================================
+
+IF OBJECT_ID('dbo.scada_timeseries', 'V') IS NOT NULL
+    DROP VIEW dbo.scada_timeseries;
+GO
+
+IF OBJECT_ID('dbo.work_orders', 'V') IS NOT NULL
+    DROP VIEW dbo.work_orders;
+GO
+
+-- =============================================================================
+-- 2. FACT TABLE (drop before dimensions — no FK enforced but cleaner)
+-- =============================================================================
+
+IF OBJECT_ID('Fact.Readings', 'U') IS NOT NULL
+    DROP TABLE Fact.Readings;
+GO
+
+-- =============================================================================
+-- 3. OPERATIONAL TABLES (Ops schema — drop child before parent)
+-- =============================================================================
+
+IF OBJECT_ID('Ops.EPAEvents', 'U') IS NOT NULL
+    DROP TABLE Ops.EPAEvents;
+GO
+
+IF OBJECT_ID('Ops.WorkOrders', 'U') IS NOT NULL
+    DROP TABLE Ops.WorkOrders;
+GO
+
+-- =============================================================================
+-- 4. DIMENSION TABLES (Dim schema — drop in FK dependency order)
+-- =============================================================================
+
+-- Dim.Sensors references Dim.Stations and Dim.MetricCatalog — drop first
+IF OBJECT_ID('Dim.Sensors', 'U') IS NOT NULL
+    DROP TABLE Dim.Sensors;
+GO
+
+-- Dim.PumpAssets references Dim.Stations — drop before Dim.Stations
+IF OBJECT_ID('Dim.PumpAssets', 'U') IS NOT NULL
+    DROP TABLE Dim.PumpAssets;
+GO
+
+-- Dim.Stations referenced by Sensors, PumpAssets, WorkOrders, EPAEvents
+IF OBJECT_ID('Dim.Stations', 'U') IS NOT NULL
+    DROP TABLE Dim.Stations;
+GO
+
+-- Dim.MetricCatalog referenced by Dim.Sensors
+IF OBJECT_ID('Dim.MetricCatalog', 'U') IS NOT NULL
+    DROP TABLE Dim.MetricCatalog;
+GO
+
+-- =============================================================================
+-- 5. SCHEMAS (only if empty — SQL Server requires schemas to be empty)
+-- =============================================================================
+
+IF EXISTS (SELECT 1 FROM sys.schemas WHERE name = 'Fact')
+    DROP SCHEMA Fact;
+GO
+
+IF EXISTS (SELECT 1 FROM sys.schemas WHERE name = 'Ops')
+    DROP SCHEMA Ops;
+GO
+
+IF EXISTS (SELECT 1 FROM sys.schemas WHERE name = 'Dim')
+    DROP SCHEMA Dim;
+GO
+
+-- =============================================================================
+-- VERIFICATION — all results should return 0 or no rows
+-- =============================================================================
+
+SELECT
+    CASE WHEN OBJECT_ID('dbo.scada_timeseries', 'V') IS NULL THEN 'OK' ELSE 'STILL EXISTS' END AS [view:scada_timeseries],
+    CASE WHEN OBJECT_ID('dbo.work_orders',       'V') IS NULL THEN 'OK' ELSE 'STILL EXISTS' END AS [view:work_orders],
+    CASE WHEN OBJECT_ID('Fact.Readings',          'U') IS NULL THEN 'OK' ELSE 'STILL EXISTS' END AS [table:Fact.Readings],
+    CASE WHEN OBJECT_ID('Ops.EPAEvents',          'U') IS NULL THEN 'OK' ELSE 'STILL EXISTS' END AS [table:Ops.EPAEvents],
+    CASE WHEN OBJECT_ID('Ops.WorkOrders',         'U') IS NULL THEN 'OK' ELSE 'STILL EXISTS' END AS [table:Ops.WorkOrders],
+    CASE WHEN OBJECT_ID('Dim.Sensors',            'U') IS NULL THEN 'OK' ELSE 'STILL EXISTS' END AS [table:Dim.Sensors],
+    CASE WHEN OBJECT_ID('Dim.PumpAssets',         'U') IS NULL THEN 'OK' ELSE 'STILL EXISTS' END AS [table:Dim.PumpAssets],
+    CASE WHEN OBJECT_ID('Dim.Stations',           'U') IS NULL THEN 'OK' ELSE 'STILL EXISTS' END AS [table:Dim.Stations],
+    CASE WHEN OBJECT_ID('Dim.MetricCatalog',      'U') IS NULL THEN 'OK' ELSE 'STILL EXISTS' END AS [table:Dim.MetricCatalog],
+    CASE WHEN NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = 'Fact') THEN 'OK' ELSE 'STILL EXISTS' END AS [schema:Fact],
+    CASE WHEN NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = 'Ops')  THEN 'OK' ELSE 'STILL EXISTS' END AS [schema:Ops],
+    CASE WHEN NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = 'Dim')  THEN 'OK' ELSE 'STILL EXISTS' END AS [schema:Dim];
+GO

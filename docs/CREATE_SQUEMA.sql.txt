@@ -1,0 +1,1001 @@
+-- =============================================================================
+-- Miami-Dade WASD MCP — Azure SQL Database Schema
+-- Structure 3: Kimball Star Schema
+-- =============================================================================
+--
+-- DESIGN DECISIONS:
+--   • Fact.Readings     — Core time-series table. ~15B rows, +4M/day.
+--                         CLUSTERED COLUMNSTORE INDEX for analytical queries.
+--   • Dim.Sensors       — Sensor dimension: links physical sensor to station,
+--                         metric type, unit and nominal thresholds.
+--   • Dim.Stations      — Pump station master data (location, EPA priority).
+--   • Dim.PumpAssets    — Individual pump/motor assets per station.
+--   • Dim.MetricCatalog — Metric type definitions and default thresholds.
+--   • Ops.WorkOrders    — CMMS work order history.
+--   • Ops.EPAEvents     — SSO and compliance events for EPA reporting.
+--
+-- MCP COMPATIBILITY:
+--   The MCP code queries by station_id + metric_type directly.
+--   A view  dbo.scada_timeseries  exposes Fact.Readings + Dim.Sensors
+--   so that _query_to_signal() works without modification.
+--   A view  dbo.work_orders  exposes Ops.WorkOrders for load_work_orders_from_azure.
+--
+-- ENVIRONMENT VARIABLES to set in .env:
+--   WASD_SCADA_TABLE  = dbo.scada_timeseries   (the compatibility view)
+--   WASD_WO_TABLE     = dbo.work_orders         (the compatibility view)
+--
+-- Run order:
+--   1. Schemas
+--   2. Dimension tables
+--   3. Fact table
+--   4. Operational tables
+--   5. Indexes
+--   6. Compatibility views
+--   7. Seed data (metric catalog + sample stations)
+-- =============================================================================
+
+SET ANSI_NULLS ON;
+SET QUOTED_IDENTIFIER ON;
+GO
+
+-- =============================================================================
+-- 1. SCHEMAS
+-- =============================================================================
+
+IF NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = 'Dim')
+    EXEC('CREATE SCHEMA Dim');
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = 'Fact')
+    EXEC('CREATE SCHEMA Fact');
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = 'Ops')
+    EXEC('CREATE SCHEMA Ops');
+GO
+
+-- =============================================================================
+-- 2. DIMENSION TABLES
+-- =============================================================================
+
+-- -----------------------------------------------------------------------------
+-- Dim.Stations — Pump station master data (~1,000 rows)
+-- -----------------------------------------------------------------------------
+-- Source of truth for every pump station in the WASD network.
+-- Referenced by all other tables via station_id.
+-- -----------------------------------------------------------------------------
+IF OBJECT_ID('Dim.Stations', 'U') IS NOT NULL DROP TABLE Dim.Stations;
+GO
+
+CREATE TABLE Dim.Stations (
+    station_id          VARCHAR(20)     NOT NULL,   -- e.g. 'PS-042'
+    station_name        NVARCHAR(200)   NOT NULL,
+    address             NVARCHAR(300)   NULL,
+    latitude            FLOAT           NULL,       -- WGS84 for Power BI GIS
+    longitude           FLOAT           NULL,
+    basin_id            VARCHAR(20)     NULL,       -- Drainage basin grouping
+    commissioned_date   DATE            NULL,       -- Infrastructure age for RUL
+    epa_priority_zone   TINYINT         NOT NULL DEFAULT 3,
+        -- 1 = highest SSO risk (EPA Consent Order priority)
+        -- 2 = elevated risk
+        -- 3 = standard monitoring
+    n_pumps             TINYINT         NOT NULL DEFAULT 1,
+    has_backup_pump     BIT             NOT NULL DEFAULT 0,
+    has_emergency_power BIT             NOT NULL DEFAULT 0,
+    is_active           BIT             NOT NULL DEFAULT 1,
+    notes               NVARCHAR(MAX)   NULL,
+    created_at          DATETIME2       NOT NULL DEFAULT SYSUTCDATETIME(),
+    updated_at          DATETIME2       NOT NULL DEFAULT SYSUTCDATETIME(),
+
+    CONSTRAINT PK_Stations PRIMARY KEY CLUSTERED (station_id)
+);
+GO
+
+-- -----------------------------------------------------------------------------
+-- Dim.MetricCatalog — Metric type definitions and global defaults (~10 rows)
+-- -----------------------------------------------------------------------------
+-- Defines every SCADA variable type, its unit, and system-wide default
+-- alert thresholds. Station-specific thresholds live in Dim.Sensors.
+-- Matches the MetricType enum in models.py exactly.
+-- -----------------------------------------------------------------------------
+IF OBJECT_ID('Dim.MetricCatalog', 'U') IS NOT NULL DROP TABLE Dim.MetricCatalog;
+GO
+
+CREATE TABLE Dim.MetricCatalog (
+    metric_type         VARCHAR(50)     NOT NULL,   -- Matches MetricType enum
+    display_name        NVARCHAR(100)   NOT NULL,
+    unit                VARCHAR(20)     NOT NULL,
+    description         NVARCHAR(300)   NULL,
+    -- Default thresholds (overridden per-sensor in Dim.Sensors)
+    default_warning_low     FLOAT       NULL,
+    default_critical_low    FLOAT       NULL,
+    default_warning_high    FLOAT       NULL,
+    default_critical_high   FLOAT       NULL,
+    -- Sampling rate guidance
+    typical_sample_interval_sec  INT    NOT NULL DEFAULT 60,
+        -- Pressure: 1s on priority stations, 30s standard
+        -- Flow:     60s
+        -- Rainfall: 300s
+        -- Level:    30s
+        -- Current:  60s
+    is_active           BIT             NOT NULL DEFAULT 1,
+
+    CONSTRAINT PK_MetricCatalog PRIMARY KEY CLUSTERED (metric_type)
+);
+GO
+
+-- -----------------------------------------------------------------------------
+-- Dim.Sensors — Physical sensor registry (~10,000 rows)
+-- -----------------------------------------------------------------------------
+-- Each row is one sensor on one pump or in one location.
+-- A single station may have multiple sensors of the same metric_type
+-- (e.g. suction pressure + discharge pressure are both 'pressure').
+-- The sensor_tag is the PLC/SCADA tag name used in the original SCADA system.
+-- -----------------------------------------------------------------------------
+IF OBJECT_ID('Dim.Sensors', 'U') IS NOT NULL DROP TABLE Dim.Sensors;
+GO
+
+CREATE TABLE Dim.Sensors (
+    sensor_id           INT IDENTITY(1,1) NOT NULL,
+    sensor_tag          VARCHAR(50)     NOT NULL,   -- Original SCADA tag: 'PT-042-01'
+    station_id          VARCHAR(20)     NOT NULL,   -- FK -> Dim.Stations
+    asset_id            INT             NULL,       -- FK -> Dim.PumpAssets (nullable for env sensors)
+    metric_type         VARCHAR(50)     NOT NULL,   -- FK -> Dim.MetricCatalog
+    unit                VARCHAR(20)     NOT NULL,
+    location_description NVARCHAR(200)  NULL,       -- 'Discharge header', 'Suction pipe', 'Wet well'
+    -- Station-specific thresholds (NULL = use Dim.MetricCatalog defaults)
+    nominal_value       FLOAT           NULL,       -- Expected value in normal operation
+    warning_low         FLOAT           NULL,
+    critical_low        FLOAT           NULL,
+    warning_high        FLOAT           NULL,
+    critical_high       FLOAT           NULL,
+    -- Calibration
+    installed_date      DATE            NULL,
+    last_calibration    DATE            NULL,
+    calibration_due     DATE            NULL,
+    is_active           BIT             NOT NULL DEFAULT 1,
+    created_at          DATETIME2       NOT NULL DEFAULT SYSUTCDATETIME(),
+
+    CONSTRAINT PK_Sensors PRIMARY KEY CLUSTERED (sensor_id),
+    CONSTRAINT UQ_Sensors_Tag UNIQUE (sensor_tag),
+    CONSTRAINT FK_Sensors_Station  FOREIGN KEY (station_id)  REFERENCES Dim.Stations(station_id),
+    CONSTRAINT FK_Sensors_Metric   FOREIGN KEY (metric_type) REFERENCES Dim.MetricCatalog(metric_type)
+);
+GO
+
+-- -----------------------------------------------------------------------------
+-- Dim.PumpAssets — Individual pump/motor assets (~2,000 rows)
+-- -----------------------------------------------------------------------------
+-- One row per physical pump. A station with 3 pumps has 3 rows here.
+-- Nominal values here feed diagnose_pump_tool when not passed explicitly.
+-- -----------------------------------------------------------------------------
+IF OBJECT_ID('Dim.PumpAssets', 'U') IS NOT NULL DROP TABLE Dim.PumpAssets;
+GO
+
+CREATE TABLE Dim.PumpAssets (
+    asset_id                INT IDENTITY(1,1) NOT NULL,
+    station_id              VARCHAR(20)     NOT NULL,   -- FK -> Dim.Stations
+    asset_tag               VARCHAR(50)     NOT NULL,   -- e.g. 'PUMP-042-A'
+    pump_model              VARCHAR(100)    NULL,       -- e.g. 'Flygt NP 3153'
+    manufacturer            VARCHAR(100)    NULL,
+    motor_hp                FLOAT           NULL,       -- Nameplate horsepower
+    motor_kw                FLOAT           NULL,       -- Calculated: HP * 0.746
+    voltage_v               INT             NULL,       -- 480 (most WASD stations)
+    phases                  TINYINT         NULL,       -- 3 for three-phase motors
+    nominal_flow_m3s        FLOAT           NULL,       -- Design point flow [m3/s]
+    nominal_pressure_kpa    FLOAT           NULL,       -- Design point pressure [kPa]
+    nominal_current_a       FLOAT           NULL,       -- Full load amps (FLA)
+    nominal_rpm             INT             NULL,       -- Nameplate speed
+    impeller_diameter_mm    INT             NULL,
+    design_life_years       SMALLINT        NULL,       -- Used by Weibull RUL model
+    install_date            DATE            NULL,
+    last_overhaul_date      DATE            NULL,
+    is_duty_pump            BIT             NOT NULL DEFAULT 1,
+        -- 1 = primary duty pump, 0 = standby/backup
+    is_active               BIT             NOT NULL DEFAULT 1,
+    notes                   NVARCHAR(MAX)   NULL,
+    created_at              DATETIME2       NOT NULL DEFAULT SYSUTCDATETIME(),
+
+    CONSTRAINT PK_PumpAssets PRIMARY KEY CLUSTERED (asset_id),
+    CONSTRAINT UQ_PumpAssets_Tag UNIQUE (asset_tag),
+    CONSTRAINT FK_PumpAssets_Station FOREIGN KEY (station_id) REFERENCES Dim.Stations(station_id)
+);
+GO
+
+-- =============================================================================
+-- 3. FACT TABLE
+-- =============================================================================
+
+-- -----------------------------------------------------------------------------
+-- Fact.Readings — Core SCADA time-series (~15B rows, +4M/day)
+-- -----------------------------------------------------------------------------
+-- DESIGN NOTES:
+--   • CLUSTERED COLUMNSTORE INDEX is the correct choice here.
+--     Azure SQL DW analytics workloads on this volume benefit from:
+--       - Up to 25x compression vs row-store
+--       - Batch mode execution for range scans
+--       - Segment elimination by sensor_id + timestamp
+--
+--   • reading_id is BIGINT IDENTITY — never used as a join key.
+--     All joins go through sensor_id (INT, small, fast).
+--
+--   • quality_flag: 0=good, 1=suspect (sensor drift), 2=bad (comms fault).
+--     The MCP _query_to_signal() does not filter on this today but can be
+--     added: AND quality_flag = 0
+--
+--   • No FK from Fact.Readings to Dim.Sensors on purpose.
+--     FK enforcement on 15B rows is prohibitively expensive.
+--     Referential integrity is maintained at the ETL/ingestion layer.
+-- -----------------------------------------------------------------------------
+IF OBJECT_ID('Fact.Readings', 'U') IS NOT NULL DROP TABLE Fact.Readings;
+GO
+
+CREATE TABLE Fact.Readings (
+    reading_id      BIGINT IDENTITY(1,1)    NOT NULL,
+    sensor_id       INT                     NOT NULL,   -- FK -> Dim.Sensors (enforced in ETL)
+    timestamp_utc   DATETIME2(3)            NOT NULL,   -- Always UTC, 1ms precision
+    value           FLOAT                   NOT NULL,
+    quality_flag    TINYINT                 NOT NULL DEFAULT 0,
+        -- 0 = good, 1 = suspect, 2 = bad
+
+    INDEX CCI_Readings CLUSTERED COLUMNSTORE
+        -- Batch mode analytics: 10-100x faster than row-store for range scans
+        -- Segment elimination on (sensor_id, timestamp_utc) reduces I/O
+);
+GO
+
+-- =============================================================================
+-- 4. OPERATIONAL TABLES
+-- =============================================================================
+
+-- -----------------------------------------------------------------------------
+-- Ops.WorkOrders — CMMS work order history
+-- -----------------------------------------------------------------------------
+-- Exported from the CMMS (Computerized Maintenance Management System).
+-- Used by load_work_orders_from_azure and generate_epa_compliance_report.
+-- -----------------------------------------------------------------------------
+IF OBJECT_ID('Ops.WorkOrders', 'U') IS NOT NULL DROP TABLE Ops.WorkOrders;
+GO
+
+CREATE TABLE Ops.WorkOrders (
+    work_order_id       VARCHAR(50)     NOT NULL,   -- Natural key from CMMS
+    station_id          VARCHAR(20)     NOT NULL,   -- FK -> Dim.Stations
+    asset_id            INT             NULL,       -- FK -> Dim.PumpAssets (nullable)
+    created_at          DATETIME2       NOT NULL,   -- Work order open date
+    completed_at        DATETIME2       NULL,       -- NULL if still open
+    wo_type             VARCHAR(30)     NOT NULL DEFAULT 'corrective',
+        -- 'corrective' | 'preventive' | 'emergency' | 'inspection'
+    failure_type        VARCHAR(100)    NULL,
+        -- 'bearing_failure' | 'seal_leak' | 'impeller_wear' | 'overflow'
+        -- 'dry_run' | 'electrical_fault' | 'check_valve' | 'control_failure'
+        -- Used by generate_epa_compliance_report: LIKE '%overflow%'
+    component           VARCHAR(100)    NULL,
+        -- 'pump_main' | 'motor' | 'impeller' | 'seal' | 'bearing'
+        -- 'check_valve' | 'pipe' | 'control_panel' | 'level_sensor'
+    description         NVARCHAR(MAX)   NULL,       -- Free text technician notes
+    cost_usd            DECIMAL(10,2)   NULL,
+    downtime_hours      DECIMAL(8,2)    NULL,       -- Used by estimate_rul availability calc
+    technician_id       VARCHAR(50)     NULL,
+    priority            TINYINT         NOT NULL DEFAULT 3,
+        -- 1=emergency, 2=urgent, 3=standard, 4=low
+    created_at_system   DATETIME2       NOT NULL DEFAULT SYSUTCDATETIME(),
+
+    CONSTRAINT PK_WorkOrders PRIMARY KEY CLUSTERED (work_order_id),
+    CONSTRAINT FK_WorkOrders_Station FOREIGN KEY (station_id) REFERENCES Dim.Stations(station_id),
+    CONSTRAINT FK_WorkOrders_Asset   FOREIGN KEY (asset_id)   REFERENCES Dim.PumpAssets(asset_id)
+);
+GO
+
+-- -----------------------------------------------------------------------------
+-- Ops.EPAEvents — SSO and compliance events for EPA Consent Order reporting
+-- -----------------------------------------------------------------------------
+-- Distinct from WorkOrders: an SSO may generate a work order AND an EPA event.
+-- The generate_epa_compliance_report tool queries this table for SSO counts.
+-- -----------------------------------------------------------------------------
+IF OBJECT_ID('Ops.EPAEvents', 'U') IS NOT NULL DROP TABLE Ops.EPAEvents;
+GO
+
+CREATE TABLE Ops.EPAEvents (
+    event_id            BIGINT IDENTITY(1,1) NOT NULL,
+    station_id          VARCHAR(20)     NOT NULL,   -- FK -> Dim.Stations
+    work_order_id       VARCHAR(50)     NULL,       -- FK -> Ops.WorkOrders (if applicable)
+    event_type          VARCHAR(50)     NOT NULL,
+        -- 'SSO'                  Sanitary Sewer Overflow
+        -- 'pump_failure'         Unplanned pump shutdown
+        -- 'pressure_exceedance'  Outside operating band
+        -- 'dry_run'              Pump ran without water
+        -- 'bypass'               Flow bypassed treatment
+    started_at          DATETIME2       NOT NULL,
+    ended_at            DATETIME2       NULL,       -- NULL if ongoing
+    duration_hours      AS (DATEDIFF(MINUTE, started_at, ISNULL(ended_at, SYSUTCDATETIME())) / 60.0),
+    volume_gallons      FLOAT           NULL,       -- SSO spill volume (EPA requirement)
+    receiving_water     NVARCHAR(100)   NULL,       -- Body of water affected
+    cause               NVARCHAR(300)   NULL,
+    corrective_action   NVARCHAR(300)   NULL,
+    reported_to_epa     BIT             NOT NULL DEFAULT 0,
+    reported_at         DATETIME2       NULL,
+    epa_reference_no    VARCHAR(50)     NULL,
+    created_at          DATETIME2       NOT NULL DEFAULT SYSUTCDATETIME(),
+
+    CONSTRAINT PK_EPAEvents PRIMARY KEY CLUSTERED (event_id),
+    CONSTRAINT FK_EPAEvents_Station   FOREIGN KEY (station_id)    REFERENCES Dim.Stations(station_id),
+    CONSTRAINT FK_EPAEvents_WorkOrder FOREIGN KEY (work_order_id) REFERENCES Ops.WorkOrders(work_order_id)
+);
+GO
+
+-- =============================================================================
+-- 5. INDEXES
+-- =============================================================================
+-- The Fact.Readings table uses CLUSTERED COLUMNSTORE (defined above).
+-- Columnstore tables do not support additional non-clustered row-store indexes
+-- in the same way, but non-clustered columnstore indexes can be added.
+-- The most important optimization here is on the dimension side.
+-- -----------------------------------------------------------------------------
+
+-- Dim.Sensors: the JOIN key used by every MCP query
+-- _query_to_signal() does: WHERE s.station_id = ? AND s.metric_type = ?
+-- This index resolves that lookup in microseconds even at 10,000 sensors.
+CREATE INDEX IX_Sensors_StationMetric
+    ON Dim.Sensors (station_id, metric_type)
+    INCLUDE (sensor_id, unit, nominal_value,
+             warning_low, critical_low, warning_high, critical_high);
+GO
+
+-- Dim.Sensors: reverse lookup by sensor_id (for JOIN from Fact side)
+CREATE INDEX IX_Sensors_SensorId
+    ON Dim.Sensors (sensor_id)
+    INCLUDE (station_id, metric_type, unit);
+GO
+
+-- Ops.WorkOrders: date-range queries by station
+-- load_work_orders_from_azure: WHERE station_id = ? AND created_at >= ?
+CREATE INDEX IX_WorkOrders_StationDate
+    ON Ops.WorkOrders (station_id, created_at DESC)
+    INCLUDE (work_order_id, completed_at, failure_type,
+             component, cost_usd, downtime_hours, wo_type);
+GO
+
+-- Ops.WorkOrders: failure_type filter (used by EPA compliance query: LIKE '%overflow%')
+CREATE INDEX IX_WorkOrders_FailureType
+    ON Ops.WorkOrders (failure_type, created_at DESC)
+    INCLUDE (station_id, work_order_id);
+GO
+
+-- Ops.EPAEvents: station + date (generate_epa_compliance_report)
+CREATE INDEX IX_EPAEvents_StationDate
+    ON Ops.EPAEvents (station_id, started_at DESC)
+    INCLUDE (event_type, ended_at, volume_gallons, reported_to_epa);
+GO
+
+-- Dim.PumpAssets: station lookup (diagnose_pump_tool nominal value retrieval)
+CREATE INDEX IX_PumpAssets_Station
+    ON Dim.PumpAssets (station_id)
+    INCLUDE (asset_id, asset_tag, pump_model,
+             nominal_flow_m3s, nominal_pressure_kpa, nominal_current_a,
+             motor_hp, design_life_years, install_date, is_duty_pump);
+GO
+
+-- =============================================================================
+-- 6. COMPATIBILITY VIEWS
+-- =============================================================================
+-- These views are the ONLY thing the MCP code talks to.
+-- The Python code uses:
+--   WASD_SCADA_TABLE = 'dbo.scada_timeseries'
+--   WASD_WO_TABLE    = 'dbo.work_orders'
+--
+-- By pointing to views instead of base tables, the star schema is completely
+-- transparent to the MCP. If the underlying tables change, only the view
+-- needs updating — the Python code stays untouched.
+-- =============================================================================
+
+-- -----------------------------------------------------------------------------
+-- dbo.scada_timeseries — MCP primary data view
+-- -----------------------------------------------------------------------------
+-- Exposes Fact.Readings joined to Dim.Sensors with the flat column layout
+-- that _query_to_signal() expects:
+--   station_id | metric_type | timestamp | value | unit
+--
+-- The MCP query pattern (from _query_to_signal):
+--   SELECT timestamp, value, unit
+--   FROM dbo.scada_timeseries
+--   WHERE station_id = :station_id
+--     AND metric_type = :metric_type
+--     AND timestamp >= :start_dt
+--     AND timestamp < :end_dt
+--   ORDER BY timestamp ASC
+--
+-- The view also exposes sensor_tag and quality_flag for future use.
+-- Only rows with quality_flag IN (0, 1) are included (excludes bad/comms-fault).
+-- -----------------------------------------------------------------------------
+IF OBJECT_ID('dbo.scada_timeseries', 'V') IS NOT NULL DROP VIEW dbo.scada_timeseries;
+GO
+
+CREATE VIEW dbo.scada_timeseries
+AS
+    SELECT
+        r.reading_id,
+        s.station_id,
+        s.metric_type,
+        s.sensor_tag,
+        r.timestamp_utc          AS [timestamp],   -- MCP expects 'timestamp'
+        r.value,
+        s.unit,
+        r.quality_flag,
+        -- Additional columns available to future MCP tools
+        s.sensor_id,
+        s.nominal_value,
+        s.warning_low,
+        s.critical_low,
+        s.warning_high,
+        s.critical_high
+    FROM
+        Fact.Readings r
+        INNER JOIN Dim.Sensors s ON r.sensor_id = s.sensor_id
+    WHERE
+        s.is_active = 1
+        AND r.quality_flag IN (0, 1);   -- Exclude quality_flag = 2 (bad readings)
+GO
+
+-- -----------------------------------------------------------------------------
+-- dbo.work_orders — MCP work order view
+-- -----------------------------------------------------------------------------
+-- Exposes Ops.WorkOrders with the flat layout that load_work_orders_from_azure
+-- and generate_epa_compliance_report expect.
+-- The SSO detection query uses: failure_type LIKE '%overflow%'
+-- -----------------------------------------------------------------------------
+IF OBJECT_ID('dbo.work_orders', 'V') IS NOT NULL DROP VIEW dbo.work_orders;
+GO
+
+CREATE VIEW dbo.work_orders
+AS
+    SELECT
+        wo.work_order_id,
+        wo.station_id,
+        wo.asset_id,
+        wo.created_at,
+        wo.completed_at,
+        wo.wo_type,
+        wo.failure_type,
+        wo.component,
+        wo.description,
+        wo.cost_usd,
+        wo.downtime_hours,
+        wo.priority,
+        -- Join station name for richer reports
+        st.station_name,
+        st.epa_priority_zone,
+        -- Join asset info for context
+        pa.pump_model,
+        pa.motor_hp
+    FROM
+        Ops.WorkOrders wo
+        INNER JOIN Dim.Stations   st ON wo.station_id = st.station_id
+        LEFT  JOIN Dim.PumpAssets pa ON wo.asset_id   = pa.asset_id;
+GO
+
+-- =============================================================================
+-- 7. SEED DATA
+-- =============================================================================
+
+-- -----------------------------------------------------------------------------
+-- Dim.MetricCatalog — 10 rows, one per MetricType enum value
+-- Default thresholds derived from WASD operational context:
+--   • Miami-Dade ~1m above sea level (article) -> lower pressure range
+--   • "Overworked pumps" (article) -> current overload is key signal
+--   • Rainfall infiltration risk (article) -> flow rate critical high at 130%
+-- -----------------------------------------------------------------------------
+INSERT INTO Dim.MetricCatalog
+    (metric_type, display_name, unit,
+     default_warning_low, default_critical_low,
+     default_warning_high, default_critical_high,
+     typical_sample_interval_sec, description)
+VALUES
+    -- Pressure [kPa]
+    -- Nominal 200-350 kPa (flat terrain, ~1m elevation)
+    -- Critical high: risk of pipe rupture on 90-year infrastructure
+    ('pressure',        'Line Pressure',           'kPa',  150.0,  80.0,  420.0,  550.0,  30,
+     'Discharge/suction line pressure. Miami-Dade low-elevation systems operate at 200-350 kPa nominal.'),
+
+    -- Flow rate [m3/s]
+    -- Warning low: <20% nominal = possible blockage or impeller wear
+    -- Critical high: >130% nominal = SSO risk under EPA Consent Order
+    ('flow_rate',       'Volumetric Flow Rate',    'm3/s',  NULL,   NULL,   NULL,   NULL,   60,
+     'Nominal thresholds are station-specific (set in Dim.Sensors). Global defaults not applicable.'),
+
+    -- Motor current [A]
+    -- Critical low: <30% nominal = dry run (pump running without water)
+    -- Warning high: >115% nominal = NEC overload protection threshold
+    ('motor_current',   'Motor Current',           'A',     NULL,   NULL,   NULL,   NULL,   60,
+     'Full load amps (FLA) vary by motor HP. Thresholds set per-sensor in Dim.Sensors.'),
+
+    -- Motor temperature [°C]
+    -- Class F insulation limit: 155°C, practical alarm at 75-90°C
+    ('motor_temp',      'Motor Winding Temperature','C',    5.0,    0.0,   75.0,   90.0,   60,
+     'Submersible motor temperature. Flygt Class F insulation: max 155C. Alarm at 90C.'),
+
+    -- Pump speed [RPM]
+    ('pump_rpm',        'Pump Speed',              'RPM',   NULL,   NULL,   NULL,   NULL,   60,
+     'Shaft speed. Nominal varies by pump model. Thresholds set per-sensor.'),
+
+    -- Vibration [g] — only for stations with IIoT accelerometers
+    -- ISO 10816 Zone C/D boundaries adapted for submersible pumps
+    ('vibration',       'Vibration (Acceleration)','g',     0.0,    0.0,    2.8,    7.1,   1,
+     'Requires IIoT accelerometer. Not currently instrumented at most WASD stations.'),
+
+    -- Rainfall [mm/h]
+    -- Miami averages 61 in/year, intense summer storms >50 mm/h
+    -- Warning: >10 mm/h = monitor for I/I; Critical: >25 mm/h = SSO risk
+    ('rainfall',        'Rainfall Intensity',      'mm/h',  0.0,    0.0,   10.0,   25.0,   300,
+     'Weather station measurement. Correlates with infiltration/inflow into aging sewer network.'),
+
+    -- Wet well level [m]
+    -- Miami shallow water table limits wet well depth to ~3-5m
+    -- High level = overflow risk (article directly links to spills)
+    ('level',           'Wet Well Level',          'm',     0.5,    0.2,    4.0,    4.5,   30,
+     'Wet well depth. High level alarm triggers SSO risk. Miami shallow water table limits depth.'),
+
+    -- Cumulative runtime hours [h]
+    -- Used by estimate_rul Weibull model
+    -- Warning: approaching design life (typically 15-20 years = 87,600-175,200 h at 100% duty)
+    ('runtime_hours',   'Cumulative Runtime Hours','h',     NULL,   NULL,   NULL,   NULL,   3600,
+     'Monotonically increasing counter. Reset on motor replacement. Key input for RUL estimation.'),
+
+    -- Energy consumption [kWh]
+    ('energy_kwh',      'Energy Consumption',      'kWh',   NULL,   NULL,   NULL,   NULL,   3600,
+     'Cumulative or interval energy. Rising energy at same flow = efficiency degradation signal.');
+GO
+
+-- -----------------------------------------------------------------------------
+-- Dim.Stations — 5 representative stations for simulation
+-- Based on the article context: 1,000+ stations, ~400,000 households,
+-- Miami-Dade flat terrain, 90-year-old infrastructure sections.
+-- Station sizes derived from 400,000 HH / 1,000 stations arithmetic.
+-- -----------------------------------------------------------------------------
+INSERT INTO Dim.Stations
+    (station_id, station_name, latitude, longitude, basin_id,
+     commissioned_date, epa_priority_zone, n_pumps,
+     has_backup_pump, has_emergency_power, notes)
+VALUES
+    -- Small neighborhood station (~400 households, residential area)
+    ('PS-042', 'Hialeah North Lift Station 042',
+     25.8576, -80.2781, 'BASIN-07',
+     '1978-03-15', 1, 2, 1, 1,
+     'EPA Priority Zone 1. Infrastructure >45 years old. High SSO history during heavy rain events.'),
+
+    -- Mid-size station (~1,200 households, mixed residential/commercial)
+    ('PS-107', 'Doral West Pumping Station 107',
+     25.8194, -80.3559, 'BASIN-12',
+     '1995-06-20', 2, 3, 1, 1,
+     'Three-pump station. One pump as standby. Moderate SSO risk.'),
+
+    -- Large regional collector (serves multiple sub-basins)
+    ('PS-201', 'Miami Lakes Regional Station 201',
+     25.9050, -80.3220, 'BASIN-03',
+     '2003-11-08', 2, 4, 1, 1,
+     'Regional collector. Four duty pumps plus one standby. Serves 3 sub-basins.'),
+
+    -- Very old infrastructure station (simulates 90-year-old section)
+    ('PS-015', 'Little Havana Legacy Station 015',
+     25.7731, -80.2298, 'BASIN-01',
+     '1934-01-01', 1, 2, 0, 0,
+     'CRITICAL: Infrastructure from 1934. No backup pump. No emergency power. EPA Consent Order priority.'),
+
+    -- New station (recently commissioned, healthy baseline for ML training)
+    ('PS-389', 'Doral East New Station 389',
+     25.8021, -80.3301, 'BASIN-15',
+     '2019-04-10', 3, 2, 1, 1,
+     'Modern station commissioned 2019. Provides clean baseline for anomaly model training.');
+GO
+
+-- -----------------------------------------------------------------------------
+-- Dim.PumpAssets — 2 pumps per station for the 5 simulation stations
+-- Nominal values derived from:
+--   • WASD county code HP formula (found in Miami-Dade ordinance records)
+--   • Flygt N-series specs: 1.3-680 kW, up to 1,760 l/s, up to 100m head
+--   • I(A) = HP * 746 / (√3 * 480V * 0.85pf * 0.90eff)
+-- -----------------------------------------------------------------------------
+
+-- PS-042 Hialeah North — small station, 25 HP pumps
+INSERT INTO Dim.PumpAssets
+    (station_id, asset_tag, pump_model, manufacturer,
+     motor_hp, motor_kw, voltage_v, phases,
+     nominal_flow_m3s, nominal_pressure_kpa, nominal_current_a, nominal_rpm,
+     design_life_years, install_date, is_duty_pump, notes)
+VALUES
+    ('PS-042', 'PUMP-042-A', 'Flygt NP 3102', 'Xylem',
+     25, 18.6, 480, 3,
+     0.018, 220.0, 31.2, 1450,
+     20, '1978-03-15', 1,
+     'Duty pump. Approaching end of design life. Monitor closely.'),
+    ('PS-042', 'PUMP-042-B', 'Flygt NP 3102', 'Xylem',
+     25, 18.6, 480, 3,
+     0.018, 220.0, 31.2, 1450,
+     20, '1995-06-01', 1,
+     'Standby pump. Replaced 1995. Good condition.');
+GO
+
+-- PS-107 Doral West — mid station, 75 HP pumps
+INSERT INTO Dim.PumpAssets
+    (station_id, asset_tag, pump_model, manufacturer,
+     motor_hp, motor_kw, voltage_v, phases,
+     nominal_flow_m3s, nominal_pressure_kpa, nominal_current_a, nominal_rpm,
+     design_life_years, install_date, is_duty_pump, notes)
+VALUES
+    ('PS-107', 'PUMP-107-A', 'Flygt NP 3153', 'Xylem',
+     75, 55.9, 480, 3,
+     0.085, 260.0, 93.5, 1450,
+     20, '1995-06-20', 1, 'Duty pump 1.'),
+    ('PS-107', 'PUMP-107-B', 'Flygt NP 3153', 'Xylem',
+     75, 55.9, 480, 3,
+     0.085, 260.0, 93.5, 1450,
+     20, '1995-06-20', 1, 'Duty pump 2.'),
+    ('PS-107', 'PUMP-107-C', 'Flygt NP 3153', 'Xylem',
+     75, 55.9, 480, 3,
+     0.085, 260.0, 93.5, 1450,
+     20, '2010-03-14', 0, 'Standby pump. Replaced 2010.');
+GO
+
+-- PS-201 Miami Lakes Regional — large station, 200 HP pumps
+INSERT INTO Dim.PumpAssets
+    (station_id, asset_tag, pump_model, manufacturer,
+     motor_hp, motor_kw, voltage_v, phases,
+     nominal_flow_m3s, nominal_pressure_kpa, nominal_current_a, nominal_rpm,
+     design_life_years, install_date, is_duty_pump)
+VALUES
+    ('PS-201', 'PUMP-201-A', 'Flygt NP 3301', 'Xylem', 200, 149.2, 480, 3, 0.35, 290.0, 249.3, 985, 20, '2003-11-08', 1),
+    ('PS-201', 'PUMP-201-B', 'Flygt NP 3301', 'Xylem', 200, 149.2, 480, 3, 0.35, 290.0, 249.3, 985, 20, '2003-11-08', 1),
+    ('PS-201', 'PUMP-201-C', 'Flygt NP 3301', 'Xylem', 200, 149.2, 480, 3, 0.35, 290.0, 249.3, 985, 20, '2003-11-08', 1),
+    ('PS-201', 'PUMP-201-D', 'Flygt NP 3301', 'Xylem', 200, 149.2, 480, 3, 0.35, 290.0, 249.3, 985, 20, '2012-07-22', 0);
+GO
+
+-- PS-015 Little Havana Legacy — very old, 15 HP pumps (small, aging)
+INSERT INTO Dim.PumpAssets
+    (station_id, asset_tag, pump_model, manufacturer,
+     motor_hp, motor_kw, voltage_v, phases,
+     nominal_flow_m3s, nominal_pressure_kpa, nominal_current_a, nominal_rpm,
+     design_life_years, install_date, is_duty_pump, notes)
+VALUES
+    ('PS-015', 'PUMP-015-A', 'Flygt BS 2085', 'Xylem',
+     15, 11.2, 480, 3,
+     0.008, 190.0, 18.7, 1750,
+     15, '1988-05-10', 1,
+     'CRITICAL: 37 years old. Design life exceeded by 22 years. Replacement budgeted FY2026.'),
+    ('PS-015', 'PUMP-015-B', 'Flygt BS 2085', 'Xylem',
+     15, 11.2, 480, 3,
+     0.008, 190.0, 18.7, 1750,
+     15, '1992-09-01', 1,
+     'Secondary pump. 33 years old. No true standby available at this station.');
+GO
+
+-- PS-389 Doral East New — modern station, 50 HP pumps
+INSERT INTO Dim.PumpAssets
+    (station_id, asset_tag, pump_model, manufacturer,
+     motor_hp, motor_kw, voltage_v, phases,
+     nominal_flow_m3s, nominal_pressure_kpa, nominal_current_a, nominal_rpm,
+     design_life_years, install_date, is_duty_pump)
+VALUES
+    ('PS-389', 'PUMP-389-A', 'Flygt NP 3127', 'Xylem', 50, 37.3, 480, 3, 0.042, 240.0, 62.4, 1450, 20, '2019-04-10', 1),
+    ('PS-389', 'PUMP-389-B', 'Flygt NP 3127', 'Xylem', 50, 37.3, 480, 3, 0.042, 240.0, 62.4, 1450, 20, '2019-04-10', 0);
+GO
+
+-- -----------------------------------------------------------------------------
+-- Dim.Sensors — One sensor per metric per pump (simulation set)
+-- Nominal thresholds derived from Dim.PumpAssets values + operational context.
+-- Flow and level thresholds are station-specific (no global defaults).
+-- -----------------------------------------------------------------------------
+
+-- PS-042 sensors
+INSERT INTO Dim.Sensors
+    (sensor_tag, station_id, asset_id, metric_type, unit, location_description,
+     nominal_value, warning_low, critical_low, warning_high, critical_high)
+SELECT 'PT-042-01', 'PS-042', a.asset_id, 'pressure', 'kPa', 'Discharge header',
+       220.0, 150.0, 80.0, 300.0, 400.0
+FROM Dim.PumpAssets a WHERE a.asset_tag = 'PUMP-042-A'
+UNION ALL
+SELECT 'FT-042-01', 'PS-042', a.asset_id, 'flow_rate', 'm3/s', 'Discharge flow meter',
+       0.018, 0.004, 0.001, 0.025, 0.030
+FROM Dim.PumpAssets a WHERE a.asset_tag = 'PUMP-042-A'
+UNION ALL
+SELECT 'IT-042-01', 'PS-042', a.asset_id, 'motor_current', 'A', 'Motor MCC panel',
+       31.2, 9.4, 5.0, 35.9, 42.0
+FROM Dim.PumpAssets a WHERE a.asset_tag = 'PUMP-042-A'
+UNION ALL
+SELECT 'TT-042-01', 'PS-042', a.asset_id, 'motor_temp', 'C', 'Motor winding sensor',
+       45.0, 5.0, 0.0, 75.0, 90.0
+FROM Dim.PumpAssets a WHERE a.asset_tag = 'PUMP-042-A'
+UNION ALL
+SELECT 'LT-042-01', 'PS-042', NULL, 'level', 'm', 'Wet well level transducer',
+       2.0, 0.5, 0.2, 4.0, 4.5
+FROM (VALUES (1)) v(x)
+UNION ALL
+SELECT 'RG-042-01', 'PS-042', NULL, 'rainfall', 'mm/h', 'Weather station',
+       0.0, 0.0, 0.0, 10.0, 25.0
+FROM (VALUES (1)) v(x);
+GO
+
+-- PS-015 sensors — critical old station, tighter high thresholds on aging pumps
+INSERT INTO Dim.Sensors
+    (sensor_tag, station_id, asset_id, metric_type, unit, location_description,
+     nominal_value, warning_low, critical_low, warning_high, critical_high)
+SELECT 'PT-015-01', 'PS-015', a.asset_id, 'pressure', 'kPa', 'Discharge header',
+       190.0, 130.0, 70.0, 260.0, 340.0
+FROM Dim.PumpAssets a WHERE a.asset_tag = 'PUMP-015-A'
+UNION ALL
+SELECT 'FT-015-01', 'PS-015', a.asset_id, 'flow_rate', 'm3/s', 'Discharge flow meter',
+       0.008, 0.002, 0.0005, 0.012, 0.015
+FROM Dim.PumpAssets a WHERE a.asset_tag = 'PUMP-015-A'
+UNION ALL
+SELECT 'IT-015-01', 'PS-015', a.asset_id, 'motor_current', 'A', 'Motor MCC panel',
+       18.7, 5.6, 2.0, 21.5, 25.0
+FROM Dim.PumpAssets a WHERE a.asset_tag = 'PUMP-015-A'
+UNION ALL
+SELECT 'TT-015-01', 'PS-015', a.asset_id, 'motor_temp', 'C', 'Motor winding sensor',
+       55.0, 5.0, 0.0, 75.0, 85.0   -- Lower critical for aging insulation
+FROM Dim.PumpAssets a WHERE a.asset_tag = 'PUMP-015-A'
+UNION ALL
+SELECT 'LT-015-01', 'PS-015', NULL, 'level', 'm', 'Wet well bubbler system',
+       1.8, 0.4, 0.2, 3.5, 4.0     -- Shallower well due to old construction
+FROM (VALUES (1)) v(x);
+GO
+
+-- PS-389 sensors — new station, nominal values from pump specs
+INSERT INTO Dim.Sensors
+    (sensor_tag, station_id, asset_id, metric_type, unit, location_description,
+     nominal_value, warning_low, critical_low, warning_high, critical_high)
+SELECT 'PT-389-01', 'PS-389', a.asset_id, 'pressure', 'kPa', 'Discharge header',
+       240.0, 160.0, 85.0, 310.0, 420.0
+FROM Dim.PumpAssets a WHERE a.asset_tag = 'PUMP-389-A'
+UNION ALL
+SELECT 'FT-389-01', 'PS-389', a.asset_id, 'flow_rate', 'm3/s', 'Magnetic flow meter',
+       0.042, 0.008, 0.002, 0.055, 0.065
+FROM Dim.PumpAssets a WHERE a.asset_tag = 'PUMP-389-A'
+UNION ALL
+SELECT 'IT-389-01', 'PS-389', a.asset_id, 'motor_current', 'A', 'VFD output current',
+       62.4, 18.7, 6.0, 71.8, 84.0
+FROM Dim.PumpAssets a WHERE a.asset_tag = 'PUMP-389-A'
+UNION ALL
+SELECT 'TT-389-01', 'PS-389', a.asset_id, 'motor_temp', 'C', 'Embedded motor sensor',
+       42.0, 5.0, 0.0, 72.0, 85.0
+FROM Dim.PumpAssets a WHERE a.asset_tag = 'PUMP-389-A'
+UNION ALL
+SELECT 'LT-389-01', 'PS-389', NULL, 'level', 'm', 'Ultrasonic level sensor',
+       2.2, 0.5, 0.2, 4.0, 4.5
+FROM (VALUES (1)) v(x);
+GO
+
+-- =============================================================================
+-- 8. SIMULATION DATA — Fact.Readings (30 days of synthetic readings)
+-- =============================================================================
+-- Generates ~30 days of synthetic SCADA readings for PS-042 and PS-015
+-- using SQL math to approximate:
+--   • Normal operation baseline (Gaussian noise around nominal)
+--   • PS-015 degradation trend (pressure declining, current rising)
+--   • Rainfall event on day 20 (flow spike on both stations)
+--
+-- This produces enough data for the MCP tools to run meaningful analysis
+-- without needing the real Azure SQL DW.
+--
+-- Volume: ~5 sensors x 2 stations x 2,880 samples/sensor/30days = ~28,800 rows
+-- (1 sample every 15 minutes — conservative for simulation)
+-- =============================================================================
+
+-- Insert pressure readings for PS-042 (healthy, stable)
+INSERT INTO Fact.Readings (sensor_id, timestamp_utc, value, quality_flag)
+SELECT
+    s.sensor_id,
+    DATEADD(MINUTE, n.n * 15, CAST(DATEADD(DAY, -30, GETUTCDATE()) AS DATETIME2)) AS timestamp_utc,
+    -- Stable pressure with slight diurnal cycle + Gaussian noise
+    s.nominal_value
+        + 15.0 * SIN(2 * 3.14159 * (n.n * 15.0) / 1440.0)  -- diurnal variation
+        + (CHECKSUM(NEWID()) % 1000) / 200.0                 -- ~±2.5 kPa noise
+        AS value,
+    0 AS quality_flag
+FROM
+    Dim.Sensors s
+    CROSS JOIN (
+        SELECT TOP 2880 ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1 AS n
+        FROM sys.objects a CROSS JOIN sys.objects b
+    ) n
+WHERE
+    s.sensor_tag = 'PT-042-01';
+GO
+
+-- Insert pressure readings for PS-015 (degrading — declining trend)
+INSERT INTO Fact.Readings (sensor_id, timestamp_utc, value, quality_flag)
+SELECT
+    s.sensor_id,
+    DATEADD(MINUTE, n.n * 15, CAST(DATEADD(DAY, -30, GETUTCDATE()) AS DATETIME2)) AS timestamp_utc,
+    -- Declining pressure trend: -0.003 kPa/min over 30 days = -13 kPa total
+    s.nominal_value
+        - (n.n * 0.003)                                       -- degradation trend
+        + 12.0 * SIN(2 * 3.14159 * (n.n * 15.0) / 1440.0)   -- diurnal variation
+        + (CHECKSUM(NEWID()) % 1000) / 250.0                  -- noise
+        AS value,
+    0 AS quality_flag
+FROM
+    Dim.Sensors s
+    CROSS JOIN (
+        SELECT TOP 2880 ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1 AS n
+        FROM sys.objects a CROSS JOIN sys.objects b
+    ) n
+WHERE
+    s.sensor_tag = 'PT-015-01';
+GO
+
+-- Insert flow rate readings for PS-042 (healthy + rainfall spike on day 20)
+INSERT INTO Fact.Readings (sensor_id, timestamp_utc, value, quality_flag)
+SELECT
+    s.sensor_id,
+    DATEADD(MINUTE, n.n * 15, CAST(DATEADD(DAY, -30, GETUTCDATE()) AS DATETIME2)) AS timestamp_utc,
+    s.nominal_value
+        + s.nominal_value * 0.08 * SIN(2 * 3.14159 * (n.n * 15.0) / 1440.0)
+        -- Rainfall spike: day 20 = n between 1920 and 2016 (4 hours)
+        + CASE WHEN n.n BETWEEN 1920 AND 2016
+               THEN s.nominal_value * 0.45 *
+                    EXP(-POWER(ABS(n.n - 1968) / 30.0, 2))  -- Gaussian pulse
+               ELSE 0 END
+        + (CHECKSUM(NEWID()) % 1000) / 50000.0
+        AS value,
+    0 AS quality_flag
+FROM
+    Dim.Sensors s
+    CROSS JOIN (
+        SELECT TOP 2880 ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1 AS n
+        FROM sys.objects a CROSS JOIN sys.objects b
+    ) n
+WHERE
+    s.sensor_tag = 'FT-042-01';
+GO
+
+-- Insert motor current readings for PS-015 (rising trend — overload developing)
+INSERT INTO Fact.Readings (sensor_id, timestamp_utc, value, quality_flag)
+SELECT
+    s.sensor_id,
+    DATEADD(MINUTE, n.n * 15, CAST(DATEADD(DAY, -30, GETUTCDATE()) AS DATETIME2)) AS timestamp_utc,
+    s.nominal_value
+        + (n.n * 0.001)                                        -- rising trend
+        + 1.5 * SIN(2 * 3.14159 * (n.n * 15.0) / 1440.0)
+        + (CHECKSUM(NEWID()) % 1000) / 2000.0
+        AS value,
+    0 AS quality_flag
+FROM
+    Dim.Sensors s
+    CROSS JOIN (
+        SELECT TOP 2880 ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1 AS n
+        FROM sys.objects a CROSS JOIN sys.objects b
+    ) n
+WHERE
+    s.sensor_tag = 'IT-015-01';
+GO
+
+-- Insert wet well level readings for both stations
+INSERT INTO Fact.Readings (sensor_id, timestamp_utc, value, quality_flag)
+SELECT
+    s.sensor_id,
+    DATEADD(MINUTE, n.n * 15, CAST(DATEADD(DAY, -30, GETUTCDATE()) AS DATETIME2)) AS timestamp_utc,
+    s.nominal_value
+        + 0.3 * SIN(2 * 3.14159 * (n.n * 15.0) / 1440.0)
+        + (CHECKSUM(NEWID()) % 1000) / 10000.0
+        AS value,
+    0 AS quality_flag
+FROM
+    Dim.Sensors s
+    CROSS JOIN (
+        SELECT TOP 2880 ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1 AS n
+        FROM sys.objects a CROSS JOIN sys.objects b
+    ) n
+WHERE
+    s.sensor_tag IN ('LT-042-01', 'LT-015-01');
+GO
+
+-- =============================================================================
+-- 9. SAMPLE WORK ORDERS — Ops.WorkOrders
+-- =============================================================================
+INSERT INTO Ops.WorkOrders
+    (work_order_id, station_id, asset_id, created_at, completed_at,
+     wo_type, failure_type, component, description,
+     cost_usd, downtime_hours, priority)
+SELECT
+    'WO-2023-00142', 'PS-042', a.asset_id,
+    '2023-04-15 08:30:00', '2023-04-15 14:45:00',
+    'corrective', 'seal_leak', 'seal',
+    'Mechanical seal leaking. Replaced seal and inspected impeller. No impeller damage found.',
+    3800.00, 6.25, 2
+FROM Dim.PumpAssets a WHERE a.asset_tag = 'PUMP-042-A'
+UNION ALL
+SELECT
+    'WO-2024-00089', 'PS-015', a.asset_id,
+    '2024-02-03 02:15:00', '2024-02-03 09:30:00',
+    'emergency', 'overflow', 'pump_main',
+    'OVERFLOW EVENT: Duty pump failed during heavy rain event. SSO reported to EPA. Activated bypass. Root cause: bearing failure.',
+    12400.00, 7.25, 1
+FROM Dim.PumpAssets a WHERE a.asset_tag = 'PUMP-015-A'
+UNION ALL
+SELECT
+    'WO-2024-00312', 'PS-015', a.asset_id,
+    '2024-08-22 10:00:00', '2024-08-23 16:00:00',
+    'corrective', 'bearing_failure', 'bearing',
+    'Bearing replacement on duty pump. Vibration levels were elevated for 3 weeks prior.',
+    5200.00, 30.0, 2
+FROM Dim.PumpAssets a WHERE a.asset_tag = 'PUMP-015-A'
+UNION ALL
+SELECT
+    'WO-2024-00445', 'PS-042', a.asset_id,
+    '2024-11-10 14:00:00', NULL,
+    'preventive', NULL, 'pump_main',
+    'Annual pump inspection. Impeller wear within acceptable limits. Seal replaced preventively.',
+    2100.00, NULL, 3
+FROM Dim.PumpAssets a WHERE a.asset_tag = 'PUMP-042-B';
+GO
+
+-- =============================================================================
+-- 10. SAMPLE EPA EVENTS — Ops.EPAEvents
+-- =============================================================================
+INSERT INTO Ops.EPAEvents
+    (station_id, work_order_id, event_type,
+     started_at, ended_at,
+     volume_gallons, receiving_water, cause,
+     corrective_action, reported_to_epa, reported_at)
+VALUES
+    ('PS-015', 'WO-2024-00089', 'SSO',
+     '2024-02-03 02:15:00', '2024-02-03 09:30:00',
+     8500.0, 'Drainage canal C-6',
+     'Duty pump bearing failure during heavy rainfall event. Wet well overflowed.',
+     'Emergency pump deployed. Failed pump repaired. Wet well inspected and cleaned.',
+     1, '2024-02-04 09:00:00');
+GO
+
+-- =============================================================================
+-- 11. VERIFICATION QUERIES
+-- =============================================================================
+-- Run these after creation to confirm the schema is correct and the
+-- compatibility views return data in the format the MCP expects.
+-- =============================================================================
+
+-- Check row counts
+SELECT 'Dim.Stations'     AS [table], COUNT(*) AS rows FROM Dim.Stations
+UNION ALL
+SELECT 'Dim.MetricCatalog',           COUNT(*) FROM Dim.MetricCatalog
+UNION ALL
+SELECT 'Dim.Sensors',                 COUNT(*) FROM Dim.Sensors
+UNION ALL
+SELECT 'Dim.PumpAssets',              COUNT(*) FROM Dim.PumpAssets
+UNION ALL
+SELECT 'Fact.Readings',               COUNT(*) FROM Fact.Readings
+UNION ALL
+SELECT 'Ops.WorkOrders',              COUNT(*) FROM Ops.WorkOrders
+UNION ALL
+SELECT 'Ops.EPAEvents',               COUNT(*) FROM Ops.EPAEvents;
+GO
+
+-- Validate dbo.scada_timeseries view — simulates exact MCP query from _query_to_signal()
+SELECT TOP 5
+    station_id, metric_type, [timestamp], value, unit
+FROM dbo.scada_timeseries
+WHERE station_id  = 'PS-042'
+  AND metric_type = 'pressure'
+ORDER BY [timestamp] ASC;
+GO
+
+-- Validate dbo.work_orders view — simulates load_work_orders_from_azure query
+SELECT TOP 5
+    work_order_id, station_id, created_at,
+    failure_type, component, cost_usd, downtime_hours
+FROM dbo.work_orders
+WHERE station_id = 'PS-015'
+ORDER BY created_at DESC;
+GO
+
+-- Check sensor thresholds are readable from view (used by check_pump_operational_alert)
+SELECT
+    station_id, metric_type, unit,
+    nominal_value, warning_low, critical_low, warning_high, critical_high
+FROM dbo.scada_timeseries
+WHERE station_id = 'PS-042'
+GROUP BY station_id, metric_type, unit,
+         nominal_value, warning_low, critical_low, warning_high, critical_high;
+GO
+
+-- =============================================================================
+-- END OF SCRIPT
+-- =============================================================================
